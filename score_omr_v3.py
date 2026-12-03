@@ -296,7 +296,8 @@ def _gemini_error_category(response):
 
 async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | None,
                        client: httpx.AsyncClient, alternate: Image.Image | None = None,
-                       require_second_pass: bool = False, system: int | None = None) -> dict:
+                       require_second_pass: bool = False, system: int | None = None,
+                       provider_state: dict | None = None) -> dict:
     """Read one cropped staff; provider errors are explicit and never become scores."""
     key = os.getenv("GEMINI_API_KEY", "").strip()
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
@@ -310,7 +311,13 @@ async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | No
         instruction += f"\nThis image is a crop of staff system {system}. Read only visible notes, use local onset 0 and local bar numbering; do not reconstruct other systems."
     if exercise is not None:
         instruction += f"\nOnly exercise number {exercise}; ignore other exercises."
-    config_error = None
+    # A permanent regional rejection affects the remaining crops of this request.
+    # Only use an explicitly configured fallback; never bypass provider restrictions.
+    config_error = (provider_state or {}).get("gemini_disabled_reason")
+    if config_error:
+        result = await _optional_vision_fallback(img, instruction, page_number, client, config_error)
+        if result is not None:return result
+        raise HTTPException(status_code=502, detail=config_error)
     if not active_key:
         config_error = "gemini_key_missing"
     elif not re.fullmatch(r"gemini-[a-zA-Z0-9_.-]+", model):
@@ -347,6 +354,8 @@ async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | No
                 category = _gemini_error_category(response)
                 logging.getLogger(__name__).warning("NOTA_OMR_GEMINI_400 category=%s", category)
                 last_reason = "gemini_400_" + category
+                if category == "region_unsupported" and provider_state is not None:
+                    provider_state["gemini_disabled_reason"] = last_reason
                 if first_valid is None and attempt + 1 < MAX_PAGE_AI_ATTEMPTS:
                     if category in ("invalid_key", "key_restricted", "billing_or_precondition") and backup_key and backup_key != active_key:
                         active_key = backup_key
@@ -519,6 +528,7 @@ async def pdf_to_notes(data: bytes, exercise: int | None = None, *, on_progress=
 
         chunks: list[dict] = []
         summaries: list[dict] = []
+        provider_state = {}
         limit = asyncio.Semaphore(OMR_CONCURRENT_SYSTEMS)
         max_conn = httpx.Limits(max_connections=OMR_CONCURRENT_SYSTEMS,
                                 max_keepalive_connections=OMR_CONCURRENT_SYSTEMS)
@@ -533,6 +543,7 @@ async def pdf_to_notes(data: bytes, exercise: int | None = None, *, on_progress=
                     alternate=cleaned_crop if "colored_handwritten_annotations_detected" in page_warnings else None,
                     require_second_pass="colored_handwritten_annotations_detected" in page_warnings,
                     system=system_idx if total_systems > 1 else None,
+                    provider_state=provider_state,
                 )
             p["system"] = system_idx
             p["warnings"] = list(dict.fromkeys([*p.get("warnings", []), *page_warnings]))
