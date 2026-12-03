@@ -133,5 +133,86 @@ class RegionalFallbackTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(err.exception.detail,"gemini_400_region_unsupported")
 
 
+class ScoreSourceTests(unittest.TestCase):
+    def archive(self, path="score.musicxml"):
+        import io, zipfile
+        result=io.BytesIO()
+        with zipfile.ZipFile(result,"w",compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("META-INF/container.xml",'<container><rootfiles><rootfile full-path="'+path+'"/></rootfiles></container>')
+            z.writestr(path,xml(note("F",1,6)+note("A",-1,6,"<chord/>")))
+        return result.getvalue()
+
+    def test_mxl_preserves_pitch_and_duration(self):
+        from score_sources import read_score_document
+        result=read_score_document(self.archive())
+        self.assertEqual(result["notes"],[66,68])
+        self.assertEqual([e["duration_beats"] for e in result["events"]],[1.5,1.5])
+
+    def test_mxl_rejects_traversal(self):
+        from score_sources import read_score_document
+        with self.assertRaises(ValueError):
+            read_score_document(self.archive("../score.musicxml"))
+
+    def test_local_optical_engine_absent(self):
+        from unittest.mock import patch
+        from score_sources import read_optical_pdf
+        with patch("score_sources.audiveris_binary",return_value=None):
+            with self.assertRaisesRegex(RuntimeError,"audiveris_not_installed"):
+                read_optical_pdf(b"")
+
+    def test_optical_adapter_export_is_unverified_and_child_has_no_keys(self):
+        import fitz, subprocess
+        from pathlib import Path
+        from unittest.mock import patch
+        from score_sources import read_optical_pdf
+        with fitz.open() as doc:
+            doc.new_page()
+            raw=doc.tobytes()
+        fixture=xml(note("F",1,6))
+        def fake_run(command,**kwargs):
+            self.assertIn("-transcribe",command)
+            self.assertNotIn("GEMINI_API_KEY",kwargs["env"])
+            self.assertNotIn("NOTA_API_TOKEN",kwargs["env"])
+            target=Path(command[command.index("-output")+1])
+            (target/"score.musicxml").write_bytes(fixture)
+            return subprocess.CompletedProcess(command,0)
+        with patch("score_sources.audiveris_binary",return_value="/opt/audiveris"),patch("score_sources.subprocess.run",side_effect=fake_run),patch.dict("os.environ",{"GEMINI_API_KEY":"test-only","NOTA_API_TOKEN":"test-only"}):
+            score=read_optical_pdf(raw)
+        self.assertEqual(score["notes"],[66])
+        self.assertEqual(score["confidence"],"low")
+        self.assertTrue(score["incomplete"])
+        self.assertEqual(score["omr_engine"],"audiveris_local")
+
+
+class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_validated_and_low_confidence(self):
+        import httpx
+        from PIL import Image
+        from unittest.mock import patch
+        import score_omr_v3
+        calls=[]
+        def handler(request):
+            self.assertEqual(str(request.url),"https://notai.uz/api/nota-omr-bridge")
+            self.assertEqual(request.headers["Authorization"],"Bearer test-only")
+            calls.append(request.method)
+            return httpx.Response(200,json={"result":{"notes":[60,66],"events":[{"midi":60,"onset_beats":0,"duration_beats":1,"bar":1},{"midi":66,"onset_beats":1,"duration_beats":.5,"bar":1}],"confidence":"high","needs_review":False,"warnings":[]}})
+        with patch.dict("os.environ",{"NOTA_API_TOKEN":"test-only","NOTA_ENABLE_VISION_FALLBACK":"true","NOTA_ENABLE_OMR_BRIDGE":"true"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                result=await score_omr_v3._optional_vision_fallback(Image.new("RGB",(200,200)),score_omr_v3.PROMPT,1,client,"gemini_400_region_unsupported")
+        self.assertEqual(calls,["POST"])
+        self.assertEqual(result["notes"],[60,66])
+        self.assertEqual(result["confidence"],"low")
+        self.assertTrue(result["needs_review"])
+    async def test_bridge_rejects_invalid_notes(self):
+        import httpx
+        from PIL import Image
+        from unittest.mock import patch
+        import score_omr_v3
+        with patch.dict("os.environ",{"NOTA_API_TOKEN":"test-only","NOTA_ENABLE_VISION_FALLBACK":"true","NOTA_ENABLE_OMR_BRIDGE":"true"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r:httpx.Response(200,json={"result":{"notes":[500],"confidence":"high"}}))) as client:
+                result=await score_omr_v3._bridge_read(Image.new("RGB",(200,200)),score_omr_v3.PROMPT,1,client,"gemini_400_region_unsupported")
+        self.assertIsNone(result)
+
+
 if __name__=="__main__":
     unittest.main()

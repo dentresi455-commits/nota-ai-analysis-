@@ -1,0 +1,25 @@
+name: Nota production configuration check
+on:
+  workflow_dispatch:
+  push:
+    branches: [omr-v3-test-20261121]
+    paths:
+      - '.github/workflows/nota-production-check.yml'
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check public service capabilities without credentials
+        run: |
+          python - <<'PY'
+          import json, urllib.request
+          fields = ("status", "version", "pdf_ai_configured", "vision_fallback_configured", "local_optical_omr_configured", "omr_v3_enabled", "long_audio_enabled", "musicxml_enabled", "mxl_enabled")
+          for name, url in (("production", "https://nota-ai-analysis.onrender.com/health"), ("staging", "https://nota-ai-omr-v3-staging.onrender.com/health")):
+              with urllib.request.urlopen(url, timeout=80) as r:
+                  data = json.load(r)
+              print("NOTA_HEALTH " + name + " " + json.dumps({k:data.get(k) for k in fields}, ensure_ascii=True), flush=True)
+              assert data.get("status") == "ok"
+          PY

@@ -30,7 +30,7 @@ try:
 except ImportError:
     pass
 
-app = FastAPI(title="NOTA AI Analysis", version="0.9.9")
+app = FastAPI(title="NOTA AI Analysis", version="0.9.11")
 # Reject concurrent heavy jobs rather than accumulating uploads in RAM.
 _ANALYSIS_LOCK = asyncio.Lock()
 MAX_PDF = (32 if os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true" else 8) * 1024 * 1024
@@ -207,10 +207,15 @@ if os.getenv("NOTA_FULL_ALIGNMENT_ENABLED", "false").lower() == "true":
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.9.9",
+    from score_sources import audiveris_binary
+    from score_omr_v3 import omr_bridge_configured
+    return {"status": "ok", "version": "0.9.11",
+            "omr_bridge_configured": omr_bridge_configured(),
+            "mxl_enabled": True,
+            "local_optical_omr_configured": bool(audiveris_binary()),
             "musicxml_enabled": True,
             "polyphonic_observations_enabled": os.getenv("NOTA_POLYPHONIC_AUDIO_ENABLED", "true").lower() == "true",
-            "vision_fallback_configured": os.getenv("NOTA_ENABLE_VISION_FALLBACK","false").lower()=="true" and any(os.getenv(k) and os.getenv(m) for k,m in (("OPENROUTER_API_KEY","NOTA_OPENROUTER_VISION_MODEL"),("GROQ_API_KEY","NOTA_GROQ_VISION_MODEL"))),
+            "vision_fallback_configured": omr_bridge_configured() or (os.getenv("NOTA_ENABLE_VISION_FALLBACK","false").lower()=="true" and any(os.getenv(k) and os.getenv(m) for k,m in (("OPENROUTER_API_KEY","NOTA_OPENROUTER_VISION_MODEL"),("GROQ_API_KEY","NOTA_GROQ_VISION_MODEL")))),
             "partial_grading_enabled": True,
             "pdf_ai_configured": bool(os.getenv("GEMINI_API_KEY")),
             "omr_v3_enabled": os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true",
@@ -791,11 +796,11 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
         failures.append(("audio",_safe_reason(exc)));_LOG.warning("NOTA_PARTIAL audio %s",failures[-1][1])
     try:
         if loop.time()>=deadline-5:raise TimeoutError()
-        if os.path.splitext(score_name or "")[1].lower() in (".musicxml",".xml"):
-            from musicxml_score import read_musicxml
+        if os.path.splitext(score_name or "")[1].lower() in (".musicxml",".xml",".mxl"):
+            from score_sources import read_score_document
             score_type="musicxml"
             if exercise is not None:raise HTTPException(422,"musicxml_exercise_selection_unsupported")
-            try:score_data=await run_in_threadpool(read_musicxml,pdf_bytes)
+            try:score_data=await run_in_threadpool(read_score_document,pdf_bytes)
             except Exception as exc:raise HTTPException(422,"musicxml_invalid_or_unsupported") from exc
         else:
             normalized_score,score_type=await run_in_threadpool(normalize_score,pdf_bytes,score_name)
@@ -811,6 +816,17 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
         progress("comparison")
     except Exception as exc:
         failures.append(("score",_safe_reason(exc)));_LOG.warning("NOTA_PARTIAL score %s",failures[-1][1])
+    # Optional, local optical engine only when explicitly installed/configured.
+    # Do not replace an already measured excerpt with a new estimate.
+    if normalized_score and exercise is None and not (score_data or {}).get("notes") and loop.time()<deadline-20:
+        try:
+            from score_sources import audiveris_binary, read_optical_pdf
+            if audiveris_binary():
+                from functools import partial
+                score_data=await run_in_threadpool(partial(read_optical_pdf,normalized_score,timeout=min(60,deadline-loop.time()-15)))
+                progress("score","optical_transcription_requires_review")
+        except Exception as exc:
+            _LOG.warning("NOTA_LOCAL_OPTICAL_FAILED %s",type(exc).__name__)
     # A failed pitch transcription must not erase independent structural evidence.
     # Run only after OMR failure, only within the remaining time budget, and
     # never use geometry candidates as reference pitches or as grade evidence.

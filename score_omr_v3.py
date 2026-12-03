@@ -204,6 +204,46 @@ def _validated_page(data: Any, page_number: int) -> dict:
             "needs_review":needs_review,"warnings":warnings}
 
 
+# The existing Nota AI Vercel project owns this HTTPS endpoint and already
+# authenticates server-to-server requests using the same analysis token.
+# The destination is fixed so that credentials cannot follow an uploaded URL.
+_OMR_BRIDGE_URL = "https://notai.uz/api/nota-omr-bridge"
+
+def omr_bridge_configured():
+    return (os.getenv("NOTA_ENABLE_VISION_FALLBACK", "false").lower()=="true"
+            and os.getenv("NOTA_ENABLE_OMR_BRIDGE", "false").lower()=="true"
+            and bool(os.getenv("NOTA_API_TOKEN","").strip()))
+
+async def _bridge_read(img, instruction, page_number, client, failed_reason):
+    if not omr_bridge_configured():
+        return None
+    try:
+        image64=_to_png_base64(img)
+        if len(image64)>3*1024*1024-12000:
+            logging.getLogger(__name__).warning("NOTA_OMR_BRIDGE_SKIPPED image_too_large")
+            return None
+        response=await client.post(
+            _OMR_BRIDGE_URL,
+            headers={"Authorization":"Bearer "+os.environ["NOTA_API_TOKEN"].strip()},
+            json={"image_base64":image64,"instruction":instruction},
+            timeout=38,
+            follow_redirects=False,
+        )
+        if response.status_code!=200:
+            logging.getLogger(__name__).warning("NOTA_OMR_BRIDGE_HTTP status=%d",response.status_code)
+            return None
+        result=_validated_page(response.json()["result"],page_number)
+        result["confidence"]="low"
+        result["needs_review"]=True
+        result["warnings"]=list(dict.fromkeys([*result["warnings"],
+            "vision_fallback_used_vercel_openrouter",failed_reason,
+            "fallback_requires_teacher_review"]))
+        logging.getLogger(__name__).info("NOTA_OMR_BRIDGE_OK notes=%d",len(result["notes"]))
+        return result
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+        logging.getLogger(__name__).warning("NOTA_OMR_BRIDGE_FAILED")
+        return None
+
 # NOTA_OMR_FALLBACK_V2: opt-in independent vision fallback for provider failures.
 # Third-party requests MUST be explicitly enabled in Render staging. Provider
 # keys and model IDs must be configured there; no credentials are embedded here.
@@ -212,6 +252,9 @@ async def _optional_vision_fallback(img: Image.Image, instruction: str,
                                     failed_reason: str) -> dict | None:
     if os.getenv("NOTA_ENABLE_VISION_FALLBACK", "false").lower() != "true":
         return None
+    bridge_result = await _bridge_read(img, instruction, page_number, client, failed_reason)
+    if bridge_result is not None:
+        return bridge_result
     data_url = None
     content = None
     # Encode only if a configured provider is actually available.
