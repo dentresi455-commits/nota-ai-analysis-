@@ -575,6 +575,34 @@ async def pdf_to_notes(data: bytes, exercise: int | None = None, *, on_progress=
                         if len(original_crops) > MAX_SYSTEMS_PER_PAGE:
                             raise HTTPException(status_code=413, detail="Too many staff systems on a page")
                         page_warnings = list(prepared.warnings)
+                        # Local pitch-only reading is deliberately narrow. A whole
+                        # single-page score must pass every staff check before use;
+                        # never infer a later system's key from a failed earlier one.
+                        if (len(doc) == 1 and exercise is None and prepared.orientation_degrees == 0
+                            and prepared.staff_systems and "colored_handwritten_annotations_detected" not in page_warnings
+                            and os.getenv("NOTA_LOCAL_OMR_ENABLED", "true").lower() == "true"):
+                            try:
+                                from local_staff_omr import read_simple_staff
+                                local = [read_simple_staff(crop) for crop in original_crops]
+                            except Exception as ex:
+                                logging.getLogger(__name__).warning("NOTA_LOCAL_OMR_REJECTED %s", type(ex).__name__)
+                                local = []
+                            if len(local) == len(original_crops) and all(local):
+                                for idx, pitches in enumerate(local):
+                                    chunks.append({"page": 1, "system": idx+1, "notes": pitches,
+                                        "events": [], "confidence": "low", "needs_review": True,
+                                        "warnings": ["local_geometric_pitch_estimate", "rhythm_unreadable", "teacher_review_required"]})
+                                summaries.append({"page": 1, "systems": len(local), "orientation_degrees_ccw": 0,
+                                    "rotation_confidence": prepared.rotation_confidence,
+                                    "warnings": ["local_geometric_pitch_estimate"], "annotation_fraction": 0})
+                                result = snapshot(True, "local_pitch_only_unverified")
+                                result["omr_engine"] = "local-geometric-pitch-v1"
+                                result["omr_version"] = "1.0"
+                                logging.getLogger(__name__).info("NOTA_LOCAL_OMR_ESTIMATE notes=%d systems=%d",
+                                    sum(map(len, local)), len(local))
+                                if on_progress is not None:
+                                    on_progress(result)
+                                return result
                         # Process one system at a time and commit its result immediately.
                         # No completed system is discarded when a subsequent one fails.
                         for idx, img in enumerate(original_crops):
