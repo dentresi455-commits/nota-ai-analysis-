@@ -184,5 +184,35 @@ class ScoreSourceTests(unittest.TestCase):
         self.assertEqual(score["omr_engine"],"audiveris_local")
 
 
+class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_validated_and_low_confidence(self):
+        import httpx
+        from PIL import Image
+        from unittest.mock import patch
+        import score_omr_v3
+        calls=[]
+        def handler(request):
+            self.assertEqual(str(request.url),"https://notai.uz/api/nota-omr-bridge")
+            self.assertEqual(request.headers["Authorization"],"Bearer test-only")
+            calls.append(request.method)
+            return httpx.Response(200,json={"result":{"notes":[60,66],"events":[{"midi":60,"onset_beats":0,"duration_beats":1,"bar":1},{"midi":66,"onset_beats":1,"duration_beats":.5,"bar":1}],"confidence":"high","needs_review":False,"warnings":[]}})
+        with patch.dict("os.environ",{"NOTA_API_TOKEN":"test-only","NOTA_ENABLE_VISION_FALLBACK":"true","NOTA_ENABLE_OMR_BRIDGE":"true"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                result=await score_omr_v3._optional_vision_fallback(Image.new("RGB",(200,200)),score_omr_v3.PROMPT,1,client,"gemini_400_region_unsupported")
+        self.assertEqual(calls,["POST"])
+        self.assertEqual(result["notes"],[60,66])
+        self.assertEqual(result["confidence"],"low")
+        self.assertTrue(result["needs_review"])
+    async def test_bridge_rejects_invalid_notes(self):
+        import httpx
+        from PIL import Image
+        from unittest.mock import patch
+        import score_omr_v3
+        with patch.dict("os.environ",{"NOTA_API_TOKEN":"test-only","NOTA_ENABLE_VISION_FALLBACK":"true","NOTA_ENABLE_OMR_BRIDGE":"true"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r:httpx.Response(200,json={"result":{"notes":[500],"confidence":"high"}}))) as client:
+                result=await score_omr_v3._bridge_read(Image.new("RGB",(200,200)),score_omr_v3.PROMPT,1,client,"gemini_400_region_unsupported")
+        self.assertIsNone(result)
+
+
 if __name__=="__main__":
     unittest.main()
