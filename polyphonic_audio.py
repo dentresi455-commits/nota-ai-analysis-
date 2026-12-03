@@ -64,4 +64,6 @@ def inspect_windows(samples,rate,*,offset=0.,core_start=0.,core_end=None,deadlin
 
 def summarize(events,attempted=None):
     pairs=[e for e in events if e['independent_pair']]
-    return {'method':'two_disjoint_spectral_frames_harmonic_rejection_v1','windows_attempted':attempted,'stable_observed_windows':len(events),'independent_pair_candidates':len(pairs),'single_component_observations':len(events)-len(pairs),'sample_windows':events[:32],'scope':'audio_only_estimate_not_verified_polyphony'}
+    # Keep pairs separately: a long monophonic introduction must not hide later chords.
+    pair_samples=pairs if len(pairs)<=256 else [pairs[round(i*(len(pairs)-1)/255)] for i in range(256)]
+    return {'method':'two_disjoint_spectral_frames_harmonic_rejection_v1','windows_attempted':attempted,'stable_observed_windows':len(events),'independent_pair_candidates':len(pairs),'single_component_observations':len(events)-len(pairs),'sample_windows':events[:32],'pair_sample_windows':pair_samples,'pair_samples_truncated':len(pairs)>len(pair_samples),'scope':'audio_only_estimate_not_verified_polyphony'}
