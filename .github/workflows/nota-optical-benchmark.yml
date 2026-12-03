@@ -7,12 +7,13 @@ on:
       - 'score_sources.py'
       - 'musicxml_score.py'
       - '.github/workflows/nota-optical-benchmark.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   optical:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,13 +21,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install pinned optical engine and notation engraver
+      - name: Install pinned optical engine with bounded no-recommends packages
         run: |
-          sudo apt-get update
-          curl -fL --retry 2 --max-time 150 https://github.com/Audiveris/audiveris/releases/download/5.7.0/Audiveris-5.7.0-ubuntu24.04-x86_64.deb -o /tmp/audiveris.deb
-          sudo apt-get install -y lilypond tesseract-ocr-eng /tmp/audiveris.deb
+          curl -fL --retry 1 --connect-timeout 15 --max-time 120 https://github.com/Audiveris/audiveris/releases/download/5.7.0/Audiveris-5.7.0-ubuntu24.04-x86_64.deb -o /tmp/audiveris.deb
+          sudo timeout 180 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 install -y --no-install-recommends /tmp/audiveris.deb tesseract-ocr-eng lilypond
           test -x /opt/audiveris/bin/Audiveris
-      - run: python -m pip install -r requirements.txt
+      - run: python -m pip install pymupdf
       - name: Actual optical PDF benchmark
         env:
           NOTA_AUDIVERIS_BIN: /opt/audiveris/bin/Audiveris
