@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 from fastapi import HTTPException
 from advanced_analysis import extract_events, _strong_attacks
+from polyphonic_audio import inspect_windows, summarize
 _SUPPORTED={'.wav','.mp3','.m4a','.ogg','.flac','.webm','.aac','.mp4','.mov','.mkv','.avi','.m4v'}
 _MAX_SECONDS=900
 _MAX_INPUT_BYTES=96*1024*1024
@@ -45,8 +46,10 @@ def audio_to_notes(raw,filename,*,on_progress=None,deadline=None):
     if ext not in _SUPPORTED:raise HTTPException(415,'Unsupported audio/video format')
     if not raw or len(raw)>_MAX_INPUT_BYTES:raise HTTPException(413,'Audio file is empty or exceeds 96 MB')
     limit=_allowed_seconds();events=[];attacks=[];analyzed_chunks=0;analyzed_seconds=0.;duration=0.
+    poly_windows=[];poly_attempted=0
+    poly_enabled=os.getenv('NOTA_POLYPHONIC_AUDIO_ENABLED','true').lower()=='true'
     def snapshot(incomplete,reason=None):
-        return {'notes':[e['midi'] for e in events],'events':[dict(e) for e in events],'attack_times_seconds':list(attacks),'timing_status':'estimated_from_monophonic_audio','duration_seconds':duration,'analyzed_seconds':round(analyzed_seconds,3),'incomplete':incomplete,'method':'overlapping 30-second autocorrelation chunks (monophonic estimate)','chunks_analyzed':analyzed_chunks,'max_audio_seconds':limit,'total_detected_events':len(events),'note_sequence_capped':False,'warnings':[reason] if reason else [],'stop_reason':reason}
+        return {'notes':[e['midi'] for e in events],'events':[dict(e) for e in events],'attack_times_seconds':list(attacks),'timing_status':'estimated_from_monophonic_audio','duration_seconds':duration,'analyzed_seconds':round(analyzed_seconds,3),'incomplete':incomplete,'method':'overlapping 30-second autocorrelation chunks (monophonic estimate)','chunks_analyzed':analyzed_chunks,'max_audio_seconds':limit,'total_detected_events':len(events),'note_sequence_capped':False,'warnings':[reason] if reason else [],'stop_reason':reason,'polyphonic_observations':summarize(poly_windows,poly_attempted) if poly_enabled else None}
     with tempfile.TemporaryDirectory(prefix='nota_long_audio_') as tmp:
         source=Path(tmp)/('input'+ext);target=Path(tmp)/'normalized.wav';source.write_bytes(raw)
         command=['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-y','-i',str(source),'-map','0:a:0','-vn','-sn','-dn','-t',str(limit+1),'-ac','1','-ar',str(_RATE),'-c:a','pcm_s16le',str(target)]
@@ -76,9 +79,16 @@ def audio_to_notes(raw,filename,*,on_progress=None,deadline=None):
                     if core_left==0 and segment and segment[0]['start']<=.05:new_attacks.insert(0,0.)
                     attacks.extend(t for t in new_attacks if not attacks or t-attacks[-1]>=.08)
                     events=next_events;analyzed_chunks+=1;analyzed_seconds=core_right/_RATE
-                    if on_progress and events:on_progress(snapshot(True))
+                    if poly_enabled and poly_attempted<1500:
+                        try:
+                            attempted,found=inspect_windows(chunk,_RATE,offset=read_left/_RATE,core_start=core_left/_RATE,core_end=core_right/_RATE,deadline=deadline,max_windows=min(150,1500-poly_attempted))
+                            poly_attempted+=attempted;poly_windows.extend(found)
+                        except Exception:
+                            pass # Independent evidence must not invalidate audio extraction.
+                    if on_progress and (events or attacks or poly_windows):on_progress(snapshot(True))
             except Exception as exc:
-                if events:return snapshot(True,'audio_time_budget_exceeded' if isinstance(exc,TimeoutError) else 'audio_chunk_failed_'+type(exc).__name__)
+                if events or attacks or poly_windows:return snapshot(True,'audio_time_budget_exceeded' if isinstance(exc,TimeoutError) else 'audio_chunk_failed_'+type(exc).__name__)
                 raise
-    if not events:raise HTTPException(422,'No stable pitched sound detected')
+    if not (events or attacks or poly_windows):raise HTTPException(422,'No stable pitched sound detected')
+    if not events:return snapshot(True,'monophonic_pitch_sequence_unavailable')
     return snapshot(False)
