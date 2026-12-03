@@ -96,5 +96,42 @@ class PipelineIntegrationTests(unittest.TestCase):
         self.assertIsNone(data["professional_report"]["overall_grade_100"])
 
 
+class RegionalFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_region_failure_then_configured_fallback(self):
+        import os, httpx
+        from unittest.mock import patch
+        from PIL import Image
+        import score_omr_v3
+        calls=[]
+        def handler(request):
+            calls.append(request.url.host)
+            if request.url.host=="generativelanguage.googleapis.com":
+                return httpx.Response(400,json={"error":{"message":"User location is not supported"}})
+            return httpx.Response(200,json={"choices":[{"finish_reason":"stop","message":{"content":'{"notes":[60,66],"events":[{"midi":60,"onset_beats":0,"duration_beats":1,"bar":1},{"midi":66,"onset_beats":1,"duration_beats":0.5,"bar":1}],"confidence":"high","warnings":[]}'}}]})
+        env={"GEMINI_API_KEY":"test-only","GEMINI_MODEL":"gemini-test","GEMINI_BACKUP_MODEL":"","NOTA_ENABLE_VISION_FALLBACK":"true","OPENROUTER_API_KEY":"test-only","NOTA_OPENROUTER_VISION_MODEL":"test/vision","GROQ_API_KEY":""}
+        state={}
+        with patch.dict(os.environ,env):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                image=Image.new("RGB",(200,200),"white")
+                for page in (1,2):
+                    result=await score_omr_v3._gemini_page(image,page_number=page,exercise=None,client=client,provider_state=state)
+                    self.assertEqual(result["notes"],[60,66])
+                    self.assertTrue(result["needs_review"])
+                    self.assertEqual(result["confidence"],"low")
+        self.assertEqual(calls,["generativelanguage.googleapis.com","openrouter.ai","openrouter.ai"])
+
+    async def test_no_configured_fallback_fails_without_inventing_notes(self):
+        import os, httpx
+        from unittest.mock import patch
+        from PIL import Image
+        from fastapi import HTTPException
+        import score_omr_v3
+        with patch.dict(os.environ,{"NOTA_ENABLE_VISION_FALLBACK":"false"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))) as client:
+                with self.assertRaises(HTTPException) as err:
+                    await score_omr_v3._gemini_page(Image.new("RGB",(200,200)),page_number=1,exercise=None,client=client,provider_state={"gemini_disabled_reason":"gemini_400_region_unsupported"})
+                self.assertEqual(err.exception.detail,"gemini_400_region_unsupported")
+
+
 if __name__=="__main__":
     unittest.main()
