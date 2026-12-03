@@ -30,7 +30,7 @@ try:
 except ImportError:
     pass
 
-app = FastAPI(title="NOTA AI Analysis", version="0.9.10")
+app = FastAPI(title="NOTA AI Analysis", version="0.9.11")
 # Reject concurrent heavy jobs rather than accumulating uploads in RAM.
 _ANALYSIS_LOCK = asyncio.Lock()
 MAX_PDF = (32 if os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true" else 8) * 1024 * 1024
@@ -208,12 +208,14 @@ if os.getenv("NOTA_FULL_ALIGNMENT_ENABLED", "false").lower() == "true":
 @app.get("/health")
 def health():
     from score_sources import audiveris_binary
-    return {"status": "ok", "version": "0.9.10",
+    from score_omr_v3 import omr_bridge_configured
+    return {"status": "ok", "version": "0.9.11",
+            "omr_bridge_configured": omr_bridge_configured(),
             "mxl_enabled": True,
             "local_optical_omr_configured": bool(audiveris_binary()),
             "musicxml_enabled": True,
             "polyphonic_observations_enabled": os.getenv("NOTA_POLYPHONIC_AUDIO_ENABLED", "true").lower() == "true",
-            "vision_fallback_configured": os.getenv("NOTA_ENABLE_VISION_FALLBACK","false").lower()=="true" and any(os.getenv(k) and os.getenv(m) for k,m in (("OPENROUTER_API_KEY","NOTA_OPENROUTER_VISION_MODEL"),("GROQ_API_KEY","NOTA_GROQ_VISION_MODEL"))),
+            "vision_fallback_configured": omr_bridge_configured() or (os.getenv("NOTA_ENABLE_VISION_FALLBACK","false").lower()=="true" and any(os.getenv(k) and os.getenv(m) for k,m in (("OPENROUTER_API_KEY","NOTA_OPENROUTER_VISION_MODEL"),("GROQ_API_KEY","NOTA_GROQ_VISION_MODEL")))),
             "partial_grading_enabled": True,
             "pdf_ai_configured": bool(os.getenv("GEMINI_API_KEY")),
             "omr_v3_enabled": os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true",
