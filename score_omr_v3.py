@@ -10,6 +10,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -269,6 +270,30 @@ async def _optional_vision_fallback(img: Image.Image, instruction: str,
     return None
 
 
+def _gemini_error_category(response):
+    """Classify an upstream error without exposing provider text or credentials."""
+    try:
+        err = response.json().get("error", {})
+        details = err.get("details", [])
+        reasons = {d.get("reason") for d in details if isinstance(d, dict) and isinstance(d.get("reason"), str)}
+        message = str(err.get("message", "")).lower()
+    except (ValueError, TypeError, AttributeError):
+        return "request_rejected"
+    if "API_KEY_INVALID" in reasons or "api key not valid" in message or "invalid api key" in message:
+        return "invalid_key"
+    if reasons.intersection({"API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED"}):
+        return "key_restricted"
+    if "location is not supported" in message or "user location" in message:
+        return "region_unsupported"
+    if "billing" in message or "precondition" in message:
+        return "billing_or_precondition"
+    if "model" in message and ("not found" in message or "not supported" in message):
+        return "model_unsupported"
+    if any(x in message for x in ("generationconfig", "generation_config", "responsemimetype", "response_mime_type", "temperature", "thinking", "maxoutputtokens", "unknown name", "invalid json payload")):
+        return "request_options"
+    return "request_rejected"
+
+
 async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | None,
                        client: httpx.AsyncClient, alternate: Image.Image | None = None,
                        require_second_pass: bool = False, system: int | None = None) -> dict:
@@ -276,6 +301,9 @@ async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | No
     key = os.getenv("GEMINI_API_KEY", "").strip()
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
     backup_model = os.getenv("GEMINI_BACKUP_MODEL", "").strip()
+    backup_key = os.getenv("GEMINI_BACKUP_API_KEY", "").strip()
+    active_key = key or backup_key
+    compatibility_retry = False
     overloaded = False
     instruction = PROMPT
     if system is not None:
@@ -283,7 +311,7 @@ async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | No
     if exercise is not None:
         instruction += f"\nOnly exercise number {exercise}; ignore other exercises."
     config_error = None
-    if not key:
+    if not active_key:
         config_error = "gemini_key_missing"
     elif not re.fullmatch(r"gemini-[a-zA-Z0-9_.-]+", model):
         config_error = "gemini_model_invalid"
@@ -306,12 +334,43 @@ async def _gemini_page(img: Image.Image, *, page_number: int, exercise: int | No
         payload = {
             "contents": [{"parts": [
                 {"text": instruction},
-                {"inline_data": {"mime_type": "image/png", "data": _to_png_base64(render)}}
+                {"inlineData": {"mimeType": "image/png", "data": _to_png_base64(render)}}
             ]}],
             "generationConfig": {"temperature": 0, "responseMimeType": "application/json", "maxOutputTokens": 4096}
         }
+        if compatibility_retry:
+            # The instruction itself still explicitly requests JSON.
+            payload.pop("generationConfig", None)
         try:
-            response = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
+            response = await client.post(url, headers={"x-goog-api-key": active_key}, json=payload)
+            if response.status_code == 400:
+                category = _gemini_error_category(response)
+                logging.getLogger(__name__).warning("NOTA_OMR_GEMINI_400 category=%s", category)
+                last_reason = "gemini_400_" + category
+                if first_valid is None and attempt + 1 < MAX_PAGE_AI_ATTEMPTS:
+                    if category in ("invalid_key", "key_restricted", "billing_or_precondition") and backup_key and backup_key != active_key:
+                        active_key = backup_key
+                        overloaded = True
+                        retry_happened = True
+                        continue
+                    if category == "model_unsupported" and backup_model and backup_model != active_model:
+                        overloaded = True
+                        retry_happened = True
+                        continue
+                    if category in ("request_options", "request_rejected") and not compatibility_retry:
+                        compatibility_retry = True
+                        retry_happened = True
+                        continue
+                raise HTTPException(status_code=502, detail=last_reason)
+            if response.status_code in (401, 403) and first_valid is None and attempt + 1 < MAX_PAGE_AI_ATTEMPTS and backup_key and backup_key != active_key:
+                active_key = backup_key
+                overloaded = True
+                retry_happened = True
+                continue
+            if response.status_code == 404 and first_valid is None and attempt + 1 < MAX_PAGE_AI_ATTEMPTS and backup_model and backup_model != active_model:
+                overloaded = True
+                retry_happened = True
+                continue
             if response.status_code in (401, 403):
                 raise HTTPException(status_code=502, detail="gemini_key_not_authorized")
             if response.status_code == 404:
