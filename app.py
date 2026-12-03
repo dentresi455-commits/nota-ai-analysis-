@@ -30,7 +30,7 @@ try:
 except ImportError:
     pass
 
-app = FastAPI(title="NOTA AI Analysis", version="0.9.8")
+app = FastAPI(title="NOTA AI Analysis", version="0.9.9")
 # Reject concurrent heavy jobs rather than accumulating uploads in RAM.
 _ANALYSIS_LOCK = asyncio.Lock()
 MAX_PDF = (32 if os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true" else 8) * 1024 * 1024
@@ -207,7 +207,10 @@ if os.getenv("NOTA_FULL_ALIGNMENT_ENABLED", "false").lower() == "true":
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.9.3",
+    return {"status": "ok", "version": "0.9.9",
+            "musicxml_enabled": True,
+            "polyphonic_observations_enabled": os.getenv("NOTA_POLYPHONIC_AUDIO_ENABLED", "true").lower() == "true",
+            "vision_fallback_configured": os.getenv("NOTA_ENABLE_VISION_FALLBACK","false").lower()=="true" and any(os.getenv(k) and os.getenv(m) for k,m in (("OPENROUTER_API_KEY","NOTA_OPENROUTER_VISION_MODEL"),("GROQ_API_KEY","NOTA_GROQ_VISION_MODEL"))),
             "partial_grading_enabled": True,
             "pdf_ai_configured": bool(os.getenv("GEMINI_API_KEY")),
             "omr_v3_enabled": os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true",
@@ -401,7 +404,15 @@ def audio_to_notes(raw, filename):
     events=extract_events(samples,rate)
     if events:
         collapsed=[e["midi"] for e in events]
-    return {"notes": collapsed[:300], "events":events, "attack_times_seconds": ([0.] if events and events[0]["start"]<=.05 else [])+_strong_attacks(samples,rate),
+    poly=None
+    if os.getenv("NOTA_POLYPHONIC_AUDIO_ENABLED","true").lower()=="true":
+        try:
+            from polyphonic_audio import inspect_windows,summarize
+            attempted,observations=inspect_windows(samples,rate,max_windows=150)
+            poly=summarize(observations,attempted)
+        except Exception:
+            pass
+    return {"notes": collapsed[:300], "events":events, "polyphonic_observations":poly, "attack_times_seconds": ([0.] if events and events[0]["start"]<=.05 else [])+_strong_attacks(samples,rate),
             "timing_status":"estimated_from_monophonic_audio" if events else "not_available",
             "duration_seconds": round(len(samples) / rate, 2),
             "method": "spectral dominant pitch (monophonic approximation)"}
@@ -518,6 +529,7 @@ def _score_pitch_component(score):
     warnings=[str(w) for w in [*score.get('warnings',[]),*score.get('score_warnings',[])]]
     for page in score.get('pages',[]):
         if isinstance(page,dict):warnings.extend(str(w) for w in page.get('warnings',[]))
+    if any(str(w).startswith("written_pitch_transposition") or str(w) in ("repeat_structure","unresolved_tie") for w in warnings):return None,None
     if not has_chords:
         if any('polyphony' in w or 'chord_not_supported' in w for w in warnings):return None,None
         return score,None
@@ -535,6 +547,8 @@ def _audio_observations(audio):
     starts=[t for t in starts if type(t) in (int,float) and math.isfinite(t) and t>=0]
     intervals=[b-a for a,b in zip(starts,starts[1:]) if .08<=b-a<=5]
     result={'attack_count':len(starts),'pitch_event_count':len(events)}
+    poly=audio.get("polyphonic_observations")
+    if isinstance(poly,dict):result["polyphonic_observations"]=poly
     if len(intervals)>=4:
         result['median_attack_interval_seconds']=round(median(intervals),3)
         result['attack_intervals_count']=len(intervals)
@@ -552,6 +566,7 @@ def estimate_partial(score, audio, bpm=None):
     s=score or {}; a=audio or {}
     s,component=_score_pitch_component(s)
     if s is None:return None
+    if (a.get("polyphonic_observations") or {}).get("independent_pair_candidates"):return None
     # Search farther into the longer stream while limiting the scored shorter excerpt.
     ref=list(s.get('notes') or [])[:1024]; played=list(a.get('notes') or [])[:1024]
     if len(ref)<=len(played):ref=ref[:256]
@@ -647,12 +662,15 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
     if not isinstance(geometry,dict) or not geometry.get("staff_systems_detected"):
         geometry=None
     audio_obs=_audio_observations(a)
-    has_audio_observations=bool(an or audio_obs["attack_count"] or audio_obs["pitch_event_count"])
+    poly=audio_obs.get("polyphonic_observations") or {}
+    has_audio_observations=bool(an or audio_obs["attack_count"] or audio_obs["pitch_event_count"] or poly.get("stable_observed_windows"))
     if not (sn or has_audio_observations or geometry):return None
     covered=[]
     if geometry and geometry.get("staff_systems_detected"):
         covered.append(f"Nota rasmining birinchi sahifasida {geometry['staff_systems_detected']} ta besh chiziqli nota satri aniqlandi. Tovush balandligi hali tasdiqlanmagan.")
-    if sn:covered.append(f"Nota faylidan {sn} ta tovush o‘qildi ({s.get('staff_system_count', 0)} ta nota satri).")
+    if sn:
+        if s.get("omr_engine")=="musicxml_no_ai":covered.append(f"MusicXML faylidan {sn} ta yozilgan tovush, {s.get('measure_count',0)} takt o‘qildi.")
+        else:covered.append(f"Nota faylidan {sn} ta tovush o‘qildi ({s.get('staff_system_count', 0)} ta nota satri).")
     if has_audio_observations:
         secs=a.get("analyzed_seconds",a.get("duration_seconds"))
         if an:
@@ -701,6 +719,10 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
     if observed is not None and observed.get('comparison_component')=='upper_printed_pitch':
         teacher="Ikki tovushli yozuvning faqat yuqori nota chizig‘i audio tovushlariga solishtirildi. Nota raqamlari zarb tartibini bildiradi. Pastki ovoz va birgalikdagi zarb bahoga kiritilmadi. "+teacher
         summary="Yuqori nota chizig‘i bo‘yicha. "+summary
+    if poly.get("stable_observed_windows"):
+        teacher+=f" Audio yozuvining {poly['stable_observed_windows']} ta barqaror qisqa bo‘lagi tekshirildi; {poly['independent_pair_candidates']} tasida ikki mustaqil tovushga mos spektral belgi topildi. Bu nota yoki akkord mosligining yakuniy bahosi emas."
+        metrics["ikki_ovoz_kuzatuvi"]={"scope":"audio_only_estimate","stable_windows":poly["stable_observed_windows"],"pair_candidate_windows":poly["independent_pair_candidates"]}
+        if poly["independent_pair_candidates"]:plans.append({"minutes":5,"task":"Ikki ovozli parchalarni alohida, keyin birga ijro etib tekshirish"})
     if geometry and observed is None:
         if not has_audio_observations:
             teacher="Nota rasmining tuzilishi bo‘yicha dastlabki geometrik kuzatuv olindi. Audio bo‘yicha ishonchli o‘lchov olinmagani uchun ijro sifati baholanmadi."
@@ -758,8 +780,16 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
         failures.append(("audio",_safe_reason(exc)));_LOG.warning("NOTA_PARTIAL audio %s",failures[-1][1])
     try:
         if loop.time()>=deadline-5:raise TimeoutError()
-        normalized_score,score_type=await run_in_threadpool(normalize_score,pdf_bytes,score_name)
-        if os.getenv("NOTA_OMR_V3_ENABLED","false").lower()=="true":
+        if os.path.splitext(score_name or "")[1].lower() in (".musicxml",".xml"):
+            from musicxml_score import read_musicxml
+            score_type="musicxml"
+            if exercise is not None:raise HTTPException(422,"musicxml_exercise_selection_unsupported")
+            try:score_data=await run_in_threadpool(read_musicxml,pdf_bytes)
+            except Exception as exc:raise HTTPException(422,"musicxml_invalid_or_unsupported") from exc
+        else:
+            normalized_score,score_type=await run_in_threadpool(normalize_score,pdf_bytes,score_name)
+        if score_type=="musicxml":pass
+        elif os.getenv("NOTA_OMR_V3_ENABLED","false").lower()=="true":
             import score_omr_v3
             _configure_score_reader(score_omr_v3)
             score_data=await score_omr_v3.pdf_to_notes(normalized_score,exercise,on_progress=score_checkpoint,deadline=deadline-5)
@@ -799,7 +829,7 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
                 partial["stage_failures"]=[{"stage":k,"reason":v} for k,v in failures]
                 return partial
     component_data,component=_score_pitch_component(score_data or {})
-    if score_data and audio_data and (component or component_data is None):
+    if score_data and audio_data and (component or component_data is None or (audio_data.get("polyphonic_observations") or {}).get("independent_pair_candidates")):
         partial=_partial_report(score_data,audio_data,None,None,profile,score_type,"comparison","chord_component_only",bpm=bpm,observed=checkpoint_grade())
         if partial:return partial
     if not failures and score_data and audio_data:
