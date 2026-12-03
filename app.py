@@ -643,8 +643,11 @@ def estimate_partial(score, audio, bpm=None):
 
 def _partial_report(score_data, audio_data, comparison, report, profile, score_type, stage, reason, bpm=None, observed=None):
     s=score_data or {}; a=audio_data or {}; sn=len(s.get("notes",[])); an=len(a.get("notes",[]))
+    geometry=s.get("geometry") if not sn else None
     if not (sn or an):return None
     covered=[]
+    if geometry and geometry.get("staff_systems_detected"):
+        covered.append(f"Nota rasmining birinchi sahifasida {geometry['staff_systems_detected']} ta besh chiziqli nota satri aniqlandi. Tovush balandligi hali tasdiqlanmagan.")
     if sn:covered.append(f"Nota faylidan {sn} ta tovush o‘qildi ({s.get('staff_system_count', 0)} ta nota satri).")
     if an:
         secs=a.get("analyzed_seconds",a.get("duration_seconds"))
@@ -692,8 +695,14 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
     if observed is not None and observed.get('comparison_component')=='upper_printed_pitch':
         teacher="Ikki tovushli yozuvning faqat yuqori nota chizig‘i audio tovushlariga solishtirildi. Nota raqamlari zarb tartibini bildiradi. Pastki ovoz va birgalikdagi zarb bahoga kiritilmadi. "+teacher
         summary="Yuqori nota chizig‘i bo‘yicha. "+summary
+    if geometry and observed is None:
+        teacher+=f" Nota rasmining birinchi sahifasida {geometry['staff_systems_detected']} ta nota satri aniqlandi."
+        if geometry.get("multiple_head_candidates",0):
+            teacher+=" Bir shtilga birikkan bir nechta nota boshchasi bo‘lishi mumkin bo‘lgan belgilar topildi. Bunday yozuvni bir ovozli kuy bilan to‘liq tenglashtirib bo‘lmaydi."
+        teacher+=" Kalit, alteratsiya va aniq nota balandliklari tasdiqlanmagan; shuning uchun nota xatolari yoki moslik foizi chiqarilmadi."
+        plans.append({"minutes":5,"task":"Saqlangan nota rasmining o‘qiladigan satrlarini pedagog bilan tekshiring; ikki tovushli zarblarda har ikki ovozni alohida nazorat qiling"})
     guidance=instrument_guidance(profile)
-    return {"audio_observations":audio_obs,"analysis_status":"partial","completed_stages":[k for k,v in (("score",sn),("audio",an),("comparison",comparison is not None)) if v],
+    return {"score_geometry":geometry,"audio_observations":audio_obs,"analysis_status":"partial","completed_stages":[k for k,v in (("score",sn),("audio",an),("comparison",comparison is not None)) if v],
         "stopped_stage":stage,"stop_reason":reason,"score":s or None,"score_input_type":score_type,"audio":a or None,
         "comparison":comparison,"partial_grading":observed,"professional_report":{"title":"NOTA AI — ijroning pedagogik tahlili","status":"partial","overall_grade_100":None,"partial_grading":observed,
         "sections":{"umumiy_xulosa":summary,"baholash_mezonlari":metrics,"aniqlangan_xatolar":issues,"pedagog_xulosasi":teacher,"individual_mashgulot_rejasi":plans},
@@ -704,12 +713,12 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
 
 async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,beats_per_measure,profile,emit):
     loop=asyncio.get_running_loop(); deadline=loop.time()+_ANALYSIS_SECONDS
-    score_data=audio_data=comparison=report=score_type=None
+    score_data=audio_data=comparison=report=score_type=normalized_score=None
     failures=[]
     cached_key=None; cached_grade=None
     def checkpoint_grade():
         nonlocal cached_key,cached_grade
-        if not score_data or not audio_data:return None
+        if not score_data or not score_data.get("notes") or not audio_data:return None
         # Cache identical snapshots, while allowing a longer measured prefix to replace them.
         key=(score_data,audio_data)
         if cached_key is None or key[0] is not cached_key[0] or key[1] is not cached_key[1]:
@@ -753,6 +762,24 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
         progress("comparison")
     except Exception as exc:
         failures.append(("score",_safe_reason(exc)));_LOG.warning("NOTA_PARTIAL score %s",failures[-1][1])
+    # A failed pitch transcription must not erase independent structural evidence.
+    # Run only after OMR failure, only within the remaining time budget, and
+    # never use geometry candidates as reference pitches or as grade evidence.
+    if (normalized_score and audio_data and audio_data.get("notes")
+        and not (score_data or {}).get("notes") and failures
+        and os.getenv("NOTA_SCORE_GEOMETRY_ENABLED","true").lower()=="true"
+        and loop.time()<deadline-18):
+        try:
+            from score_geometry import inspect_first_page
+            geometry=await run_in_threadpool(inspect_first_page,normalized_score)
+            if geometry and geometry.get("staff_systems_detected"):
+                score_data={**(score_data or {}),"notes":[],"events":[],"confidence":"low",
+                    "needs_review":True,"incomplete":True,"geometry":geometry,
+                    "transcription_status":"structure_only_unverified"}
+                _LOG.info("NOTA_SCORE_GEOMETRY systems=%d possible_multiple_heads=%d",geometry["staff_systems_detected"],geometry["multiple_head_candidates"])
+                progress("score","structure_only_unverified")
+        except Exception as exc:
+            _LOG.warning("NOTA_SCORE_GEOMETRY_SKIPPED %s",type(exc).__name__)
     # Incomplete transcriptions must never be compared as though they are full pieces.
     if score_data and audio_data:
         rn=len(score_data.get("notes") or []); pn=len(audio_data.get("notes") or [])
