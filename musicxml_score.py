@@ -2,6 +2,7 @@
 Structured scores only: no inference from pixels or audio.
 """
 from fractions import Fraction
+import re
 from xml.etree import ElementTree as ET
 
 _STEPS = dict(C=0,D=2,E=4,F=5,G=7,A=9,B=11)
@@ -9,8 +10,10 @@ _STEPS = dict(C=0,D=2,E=4,F=5,G=7,A=9,B=11)
 def read_musicxml(raw):
     if not raw or len(raw)>8*1024*1024:
         raise ValueError("musicxml_size_limit")
-    # Reject internal entities/DTD expansion and non-UTF-8 encodings.
+    # Accept the common external MusicXML declaration without loading a DTD.
+    # Reject internal subsets/entities and non-UTF-8 encodings.
     text=raw.decode("utf-8-sig")
+    text=re.sub(r'<!DOCTYPE\s+score-partwise\s+(?:PUBLIC\s+"[^"<>\[\]]*"\s+"[^"<>\[\]]*"|SYSTEM\s+"[^"<>\[\]]*")\s*>', "", text, count=1)
     if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
         raise ValueError("musicxml_dtd_not_supported")
     root=ET.fromstring(text)
@@ -21,7 +24,7 @@ def read_musicxml(raw):
     parts=root.findall("part")
     if len(parts)!=1:
         raise ValueError("musicxml_select_one_part")
-    events=[]; ties={}; offset=Fraction(0); div=1; warnings=set()
+    events=[]; ties={}; offset=Fraction(0); div=1; warnings=set();bar=0
     def integer(node,path,default=None):
         v=node.findtext(path)
         if v is None and default is not None:return default
@@ -88,4 +91,4 @@ def read_musicxml(raw):
     return {"notes":[e["midi"] for e in events],"events":events,"confidence":"high" if not warnings else "low",
             "timing_status":"written_musicxml","transcription_status":"structured_written_score",
             "needs_review":bool(warnings),"warnings":sorted(warnings),"incomplete":bool(warnings-{"polyphony"}),
-            "omr_engine":"musicxml_no_ai","staff_system_count":None}
+            "omr_engine":"musicxml_no_ai","staff_system_count":None,"measure_count":bar}
