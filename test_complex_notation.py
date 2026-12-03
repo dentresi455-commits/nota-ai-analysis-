@@ -56,5 +56,45 @@ class PolyphonicTests(unittest.TestCase):
     def test_no_bpm_no_comparison(self):
         self.assertIsNone(compare_windows({"omr_engine":"musicxml_no_ai"},{},None))
 
+class PipelineIntegrationTests(unittest.TestCase):
+    def test_pairs_after_monophonic_intro(self):
+        single=[{"start_seconds":i*.2,"duration_seconds":.2,"candidate_midi":[60],"independent_pair":False} for i in range(40)]
+        pair={"start_seconds":8.0,"duration_seconds":.2,"candidate_midi":[60,64],"independent_pair":True}
+        result=summarize(single+[pair],41)
+        self.assertEqual(result["pair_sample_windows"],[pair])
+
+    def test_authenticated_api_musicxml_and_wav(self):
+        import io, os, wave, shutil
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import app
+        self.assertIsNotNone(shutil.which("ffmpeg"),"FFmpeg required for integration test")
+        score=xml(note("C",0,4)+note("E",0,4,"<chord/>")+note("D",0,4)+note("F",1,4,"<chord/>")+note("E",0,4)+note("G",0,4,"<chord/>")+note("F",0,4)+note("A",0,4,"<chord/>"))
+        rate=16000;t=np.arange(rate)/rate
+        tones=[]
+        for pair in [(60,64),(62,66),(64,67),(65,69)]:
+            segment=np.zeros(rate)
+            for n in pair:
+                f=440*2**((n-69)/12)
+                segment+=.26*np.sin(2*np.pi*f*t)+.12*np.sin(4*np.pi*f*t)
+            ramp=np.minimum(1,np.minimum(t/.01,(1-t)/.01))
+            tones.append(segment*ramp)
+        buffer=io.BytesIO()
+        with wave.open(buffer,"wb") as wav:
+            wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(rate)
+            wav.writeframes((np.concatenate(tones)*32767).astype("<i2").tobytes())
+        with patch.dict(os.environ,{"NOTA_API_TOKEN":"test-only","NOTA_LONG_AUDIO_ENABLED":"false","NOTA_POLYPHONIC_AUDIO_ENABLED":"true"}):
+            with TestClient(app.app) as client:
+                result=client.post("/v1/analyze-files",files={"score":("piece.musicxml",score,"application/xml"),"audio":("piece.wav",buffer.getvalue(),"audio/wav")},data={"bpm":"60"},headers={"Authorization":"Bearer test-only"})
+        self.assertEqual(result.status_code,200,result.text)
+        data=result.json()
+        self.assertEqual(data["score_input_type"],"musicxml")
+        self.assertEqual(data["analysis_status"],"partial")
+        self.assertGreaterEqual(data["audio_observations"]["polyphonic_observations"]["independent_pair_candidates"],3)
+        self.assertIsNotNone(data["polyphonic_comparison"])
+        self.assertGreaterEqual(data["polyphonic_comparison"]["matching_windows"],3)
+        self.assertIsNone(data["professional_report"]["overall_grade_100"])
+
+
 if __name__=="__main__":
     unittest.main()
