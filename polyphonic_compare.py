@@ -30,7 +30,8 @@ def compare_windows(score,audio,bpm):
         last=t
     unique={}
     for a,b,p in spans:unique.setdefault(p,[]).append((a,b))
-    observations=(audio.get("polyphonic_observations") or {}).get("sample_windows") or []
+    evidence=audio.get("polyphonic_observations") or {}
+    observations=evidence.get("pair_sample_windows",evidence.get("sample_windows")) or []
     windows=[]
     for w in observations[:256]:
         if not w.get("independent_pair"):continue
