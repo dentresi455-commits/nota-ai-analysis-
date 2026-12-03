@@ -503,7 +503,7 @@ def _configure_score_reader(module):
     old2='If two notes form a chord, do not silently invent a single melodic note;\nset needs_review true and warn "polyphony" or "chord_not_supported".'
     new2='If notes share an attack, output one event per pitch with identical onset_beats, sorted lowest pitch first. Add warning "polyphony" and needs_review true. Do not serialize chords as sequential attacks.'
     if old not in module.PROMPT or old2 not in module.PROMPT:raise RuntimeError("omr_prompt_version_mismatch")
-    module.PROMPT=module.PROMPT.replace(old,new).replace(old2,new2).replace("standard monophonic five-line staff","conventional five-line staff")+"\nNOTA_V099_CHORD_EVENTS: Distinguish number of noteheads from number of attacks. For repeated identical pitches, output each printed attack separately (except ties). Preserve accidentals, clefs and every chord pitch. If uncertain, flag it; do not guess."
+    module.PROMPT=module.PROMPT.replace(old,new).replace(old2,new2).replace("standard monophonic five-line staff","conventional five-line staff")+"\nNOTA_V099_CHORD_EVENTS: Distinguish number of noteheads from number of attacks. For repeated identical pitches, output each printed attack separately (except ties). Preserve accidentals, clefs and every chord pitch. Read the key signature before individual notes. Apply local sharps, flats and naturals to their notated pitch and octave until the next barline; do not apply the accidental to an unrelated voice or pitch by guesswork. Use actual quarter-note durations (eighth=0.5, sixteenth=0.25, dotted quarter=1.5), preserve rests as onset gaps, and retain each simultaneous voice duration separately. Flag uncertain key signatures, accidentals, ties, or durations; if rhythm cannot be read return pitch-only data, not invented equal durations."
     original_join=module._join_pages
     def join_with_warnings(pages):
         result=original_join(pages)
@@ -719,10 +719,21 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
     if observed is not None and observed.get('comparison_component')=='upper_printed_pitch':
         teacher="Ikki tovushli yozuvning faqat yuqori nota chizig‘i audio tovushlariga solishtirildi. Nota raqamlari zarb tartibini bildiradi. Pastki ovoz va birgalikdagi zarb bahoga kiritilmadi. "+teacher
         summary="Yuqori nota chizig‘i bo‘yicha. "+summary
+    chord_comparison=None
+    if poly.get("independent_pair_candidates") and sn:
+        try:
+            from polyphonic_compare import compare_windows
+            chord_comparison=compare_windows(s,a,bpm)
+        except Exception as exc:
+            _LOG.warning("NOTA_CHORD_COMPARE_SKIPPED %s",type(exc).__name__)
     if poly.get("stable_observed_windows"):
         teacher+=f" Audio yozuvining {poly['stable_observed_windows']} ta barqaror qisqa bo‘lagi tekshirildi; {poly['independent_pair_candidates']} tasida ikki mustaqil tovushga mos spektral belgi topildi. Bu nota yoki akkord mosligining yakuniy bahosi emas."
         metrics["ikki_ovoz_kuzatuvi"]={"scope":"audio_only_estimate","stable_windows":poly["stable_observed_windows"],"pair_candidate_windows":poly["independent_pair_candidates"]}
         if poly["independent_pair_candidates"]:plans.append({"minutes":5,"task":"Ikki ovozli parchalarni alohida, keyin birga ijro etib tekshirish"})
+    if chord_comparison:
+        teacher+=f" Partitura bilan vaqt bo‘yicha moslashtirilgan {chord_comparison['compared_windows']} ta ikki tovushli bo‘lakdan {chord_comparison['matching_windows']} tasida ikkala yozilgan tovushga mos spektral belgi topildi; {chord_comparison['possible_difference_windows']} tasida ehtimoliy farq kuzatildi. Bu bo‘laklar soni, nota soni emas; pedagog tekshiruvi zarur."
+        metrics["ikki_ovoz_mosligi"]=chord_comparison
+        if chord_comparison["possible_difference_windows"]:plans.append({"minutes":5,"task":"Hisobotda belgilangan vaqt oralig‘idagi ikkala tovushni alohida tekshirib, qayta ijro etish"})
     if geometry and observed is None:
         if not has_audio_observations:
             teacher="Nota rasmining tuzilishi bo‘yicha dastlabki geometrik kuzatuv olindi. Audio bo‘yicha ishonchli o‘lchov olinmagani uchun ijro sifati baholanmadi."
@@ -732,7 +743,7 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
         teacher+=" Kalit, alteratsiya va aniq nota balandliklari tasdiqlanmagan; shuning uchun nota xatolari yoki moslik foizi chiqarilmadi."
         plans.append({"minutes":5,"task":"Saqlangan nota rasmining o‘qiladigan satrlarini pedagog bilan tekshiring; ikki tovushli zarblarda har ikki ovozni alohida nazorat qiling"})
     guidance=instrument_guidance(profile)
-    return {"score_geometry":geometry,"audio_observations":audio_obs,"analysis_status":"partial","completed_stages":[k for k,v in (("score_geometry",geometry),("score",sn),("audio",has_audio_observations),("comparison",comparison is not None)) if v],
+    return {"score_geometry":geometry,"audio_observations":audio_obs,"polyphonic_comparison":chord_comparison,"analysis_status":"partial","completed_stages":[k for k,v in (("score_geometry",geometry),("score",sn),("audio",has_audio_observations),("comparison",comparison is not None)) if v],
         "stopped_stage":stage,"stop_reason":reason,"score":s or None,"score_input_type":score_type,"audio":a or None,
         "comparison":comparison,"partial_grading":observed,"professional_report":{"title":"NOTA AI — ijroning pedagogik tahlili","status":"partial","overall_grade_100":None,"partial_grading":observed,
         "sections":{"umumiy_xulosa":summary,"baholash_mezonlari":metrics,"aniqlangan_xatolar":issues,"pedagog_xulosasi":teacher,"individual_mashgulot_rejasi":plans},
