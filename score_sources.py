@@ -68,7 +68,7 @@ def read_optical_pdf(raw, *, timeout=50):
         # The child receives no service or provider credentials.
         env={k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","JAVA_HOME","LD_LIBRARY_PATH","TESSDATA_PREFIX")}
         env.update(HOME=str(root),XDG_CONFIG_HOME=str(root/"config"),XDG_CACHE_HOME=str(root/"cache"),XDG_DATA_HOME=str(root/"data"),JAVA_TOOL_OPTIONS="-Xmx1024m -Djava.awt.headless=true")
-        command=[binary,"-batch","-export","-output",str(target),"--",str(source)]
+        command=[binary,"-batch","-transcribe","-export","-output",str(target),"--",str(source)]
         with (root/"engine.log").open("wb") as log:
             result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,
                                   timeout=max(1,min(120,float(timeout))),env=env,check=False)
