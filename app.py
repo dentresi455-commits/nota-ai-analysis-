@@ -642,16 +642,23 @@ def estimate_partial(score, audio, bpm=None):
 
 
 def _partial_report(score_data, audio_data, comparison, report, profile, score_type, stage, reason, bpm=None, observed=None):
-    s=score_data or {}; a=audio_data or {}; sn=len(s.get("notes",[])); an=len(a.get("notes",[]))
+    s=score_data or {}; a=audio_data or {}; sn=len(s.get("notes") or []); an=len(a.get("notes") or [])
     geometry=s.get("geometry") if not sn else None
-    if not (sn or an):return None
+    if not isinstance(geometry,dict) or not geometry.get("staff_systems_detected"):
+        geometry=None
+    audio_obs=_audio_observations(a)
+    has_audio_observations=bool(an or audio_obs["attack_count"] or audio_obs["pitch_event_count"])
+    if not (sn or has_audio_observations or geometry):return None
     covered=[]
     if geometry and geometry.get("staff_systems_detected"):
         covered.append(f"Nota rasmining birinchi sahifasida {geometry['staff_systems_detected']} ta besh chiziqli nota satri aniqlandi. Tovush balandligi hali tasdiqlanmagan.")
     if sn:covered.append(f"Nota faylidan {sn} ta tovush o‘qildi ({s.get('staff_system_count', 0)} ta nota satri).")
-    if an:
+    if has_audio_observations:
         secs=a.get("analyzed_seconds",a.get("duration_seconds"))
-        covered.append(f"Ijrodan {an} ta tovush ajratildi"+(f"; {secs:.1f} soniya o‘lchandi." if isinstance(secs,(int,float)) else "."))
+        if an:
+            covered.append(f"Ijrodan {an} ta tovush ajratildi"+(f"; {secs:.1f} soniya o‘lchandi." if isinstance(secs,(int,float)) and math.isfinite(secs) else "."))
+        else:
+            covered.append(f"Audio yozuvida {audio_obs['attack_count']} ta zarb va {audio_obs['pitch_event_count']} ta tovush hodisasi ajratildi; nota ketma-ketligi tasdiqlanmagan.")
     summary="Tahlil qilingan parcha. "+" ".join(covered)
     metrics={k:None for k in ("nota_ketma_ketligi","ritm","temp","intonatsiya","artikulyatsiya","ifodalilik")}
     issues=[]; plans=[]; teacher="Nota va ijroni solishtirish uchun ravshanroq parcha kerak."
@@ -682,8 +689,7 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
         plans.append({'minutes':5,'task':'Moslashtirilgan parchani sekin tempda qayta ijro etish'})
         plans.append({'minutes':3,'task':'Shu parchani qayta yozib natijalarni solishtirish'})
         comparison={"reference_count":observed["reference_count"],"performed_count":observed["performed_count"],"compared_note_count":observed["compared_note_count"],"note_similarity_percent":observed["criteria"]["notation_accuracy"]["score_percent"],"comparison_status":"tentative","assessment_scope":"observed_excerpt_only","reference_start":observed["reference_start"],"performed_start":observed["performed_start"],"rhythm_scored":observed["criteria"]["rhythm"]["score_percent"] is not None,"detailed_feedback":{"correct_notes":exact,"errors":issues,"error_counts":counts}}
-    audio_obs=_audio_observations(a)
-    if observed is None and an:
+    if observed is None and has_audio_observations:
         teacher="Ijro yozuvida ajratilgan tovushlar asosida quyidagi o‘lchovlar olindi. Nota bilan mos parcha tasdiqlanmagani uchun nota xatolari va umumiy ball belgilanmadi. "
         if audio_obs.get('attack_intervals_count'):
             teacher+=f"{audio_obs['attack_intervals_count']} ta zarb oralig‘i o‘lchandi; median {audio_obs['median_attack_interval_seconds']} soniya. "
@@ -696,13 +702,15 @@ def _partial_report(score_data, audio_data, comparison, report, profile, score_t
         teacher="Ikki tovushli yozuvning faqat yuqori nota chizig‘i audio tovushlariga solishtirildi. Nota raqamlari zarb tartibini bildiradi. Pastki ovoz va birgalikdagi zarb bahoga kiritilmadi. "+teacher
         summary="Yuqori nota chizig‘i bo‘yicha. "+summary
     if geometry and observed is None:
+        if not has_audio_observations:
+            teacher="Nota rasmining tuzilishi bo‘yicha dastlabki geometrik kuzatuv olindi. Audio bo‘yicha ishonchli o‘lchov olinmagani uchun ijro sifati baholanmadi."
         teacher+=f" Nota rasmining birinchi sahifasida {geometry['staff_systems_detected']} ta nota satri aniqlandi."
         if geometry.get("multiple_head_candidates",0):
             teacher+=" Bir shtilga birikkan bir nechta nota boshchasi bo‘lishi mumkin bo‘lgan belgilar topildi. Bunday yozuvni bir ovozli kuy bilan to‘liq tenglashtirib bo‘lmaydi."
         teacher+=" Kalit, alteratsiya va aniq nota balandliklari tasdiqlanmagan; shuning uchun nota xatolari yoki moslik foizi chiqarilmadi."
         plans.append({"minutes":5,"task":"Saqlangan nota rasmining o‘qiladigan satrlarini pedagog bilan tekshiring; ikki tovushli zarblarda har ikki ovozni alohida nazorat qiling"})
     guidance=instrument_guidance(profile)
-    return {"score_geometry":geometry,"audio_observations":audio_obs,"analysis_status":"partial","completed_stages":[k for k,v in (("score",sn),("audio",an),("comparison",comparison is not None)) if v],
+    return {"score_geometry":geometry,"audio_observations":audio_obs,"analysis_status":"partial","completed_stages":[k for k,v in (("score_geometry",geometry),("score",sn),("audio",has_audio_observations),("comparison",comparison is not None)) if v],
         "stopped_stage":stage,"stop_reason":reason,"score":s or None,"score_input_type":score_type,"audio":a or None,
         "comparison":comparison,"partial_grading":observed,"professional_report":{"title":"NOTA AI — ijroning pedagogik tahlili","status":"partial","overall_grade_100":None,"partial_grading":observed,
         "sections":{"umumiy_xulosa":summary,"baholash_mezonlari":metrics,"aniqlangan_xatolar":issues,"pedagog_xulosasi":teacher,"individual_mashgulot_rejasi":plans},
@@ -765,7 +773,7 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
     # A failed pitch transcription must not erase independent structural evidence.
     # Run only after OMR failure, only within the remaining time budget, and
     # never use geometry candidates as reference pitches or as grade evidence.
-    if (normalized_score and audio_data and audio_data.get("notes")
+    if (normalized_score
         and not (score_data or {}).get("notes") and failures
         and os.getenv("NOTA_SCORE_GEOMETRY_ENABLED","true").lower()=="true"
         and loop.time()<deadline-18):
@@ -866,7 +874,13 @@ async def analyze_files(score: UploadFile=File(...),audio: UploadFile=File(...),
                     result=await _run_files(*args,emit=emit)
                 frame={"type":"final","data":result}
             except Exception as exc:
-                frame={"type":"final","data":last} if last else {"type":"error","status":exc.status_code if isinstance(exc,HTTPException) else 502,"code":_safe_reason(exc)}
+                if last:
+                    reason=_safe_reason(exc)
+                    stage=last.get("stopped_stage") or "analysis"
+                    recovered={**last,"stop_reason":reason,"stage_failures":[*(last.get("stage_failures") or []),{"stage":stage,"reason":reason}]}
+                    frame={"type":"final","data":recovered}
+                else:
+                    frame={"type":"error","status":exc.status_code if isinstance(exc,HTTPException) else 502,"code":_safe_reason(exc)}
             finished=True
             if queue.full():queue.get_nowait()
             queue.put_nowait(frame)
