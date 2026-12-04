@@ -33,4 +33,7 @@ jobs:
         env:
           NOTA_AUDIVERIS_BIN: /opt/audiveris/bin/Audiveris
           TESSDATA_PREFIX: /usr/share/tesseract-ocr/5/tessdata
-        run: python benchmark_optical_pdf.py
+          NOTA_FIXTURE_OUTPUT: /tmp/nota-fixture.pdf
+        run: |
+          python benchmark_optical_pdf.py
+          python -c 'import base64; print("NOTA_PUBLIC_SYNTHETIC_PDF_BASE64 "+base64.b64encode(open("/tmp/nota-fixture.pdf","rb").read()).decode())'
