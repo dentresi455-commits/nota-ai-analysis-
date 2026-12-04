@@ -67,7 +67,10 @@ def read_optical_pdf(raw, *, timeout=50):
         target=root/"result";target.mkdir()
         # The child receives no service or provider credentials.
         env={k:v for k,v in os.environ.items() if k in ("PATH","LANG","LC_ALL","JAVA_HOME","LD_LIBRARY_PATH","TESSDATA_PREFIX")}
-        env.update(HOME=str(root),XDG_CONFIG_HOME=str(root/"config"),XDG_CACHE_HOME=str(root/"cache"),XDG_DATA_HOME=str(root/"data"),JAVA_TOOL_OPTIONS="-Xmx1024m -Djava.awt.headless=true")
+        try: heap=max(192,min(1024,int(os.getenv("NOTA_AUDIVERIS_HEAP_MB","1024"))))
+        except ValueError: heap=1024
+        options=f"-Xms32m -Xmx{heap}m -XX:ActiveProcessorCount=2 -Djava.awt.headless=true"
+        env.update(HOME=str(root),XDG_CONFIG_HOME=str(root/"config"),XDG_CACHE_HOME=str(root/"cache"),XDG_DATA_HOME=str(root/"data"),JAVA_TOOL_OPTIONS=options,_JAVA_OPTIONS=options,OMP_THREAD_LIMIT="1")
         command=[binary,"-batch","-transcribe","-export","-output",str(target),"--",str(source)]
         with (root/"engine.log").open("wb") as log:
             result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,
