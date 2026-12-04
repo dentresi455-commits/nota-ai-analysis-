@@ -1,0 +1,17 @@
+FROM ubuntu:24.04 AS fixture
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends lilypond python3 && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY benchmark_optical_pdf.py score_sources.py musicxml_score.py ./
+RUN mkdir -p /fixture && python3 -c 'from benchmark_optical_pdf import SCORE; open("/fixture/score.ly","w").write(SCORE)' && lilypond -dno-point-and-click -o /fixture/score /fixture/score.ly
+
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PATH="/opt/venv/bin:$PATH" NOTA_AUDIVERIS_BIN=/opt/audiveris/bin/Audiveris TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata NOTA_AUDIVERIS_HEAP_MB=256
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv libtesseract5 tesseract-ocr-eng fontconfig fonts-dejavu-core libfreetype6 libx11-6 libxext6 libxrender1 libxtst6 libxi6 libasound2t64 && curl -fsSL --retry 2 --connect-timeout 15 --max-time 120 https://github.com/Audiveris/audiveris/releases/download/5.7.0/Audiveris-5.7.0-ubuntu24.04-x86_64.deb -o /tmp/audiveris.deb && dpkg-deb -x /tmp/audiveris.deb / && test -x /opt/audiveris/bin/Audiveris && rm /tmp/audiveris.deb && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /opt/venv && pip install --no-cache-dir 'fastapi>=0.115,<1' 'uvicorn>=0.34,<1' 'PyMuPDF>=1.25,<2'
+WORKDIR /app
+COPY optical_worker.py score_sources.py musicxml_score.py benchmark_optical_pdf.py ./
+COPY --from=fixture /fixture/score.pdf /opt/nota-fixture/score.pdf
+RUN useradd -m -u 10001 nota && chown -R nota:nota /app
+USER nota
+CMD ["sh","-c","exec uvicorn optical_worker:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
