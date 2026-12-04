@@ -3,6 +3,7 @@ Expected notes/timing are independent of the optical engine output.
 This is not a benchmark of photographed or handwritten scores.
 """
 import json
+import os
 from collections import Counter
 from pathlib import Path
 import subprocess
@@ -36,7 +37,10 @@ def main():
         root=Path(directory)
         (root/"score.ly").write_text(SCORE)
         subprocess.run(["lilypond","-dno-point-and-click","-o",str(root/"score"),str(root/"score.ly")],check=True,timeout=90)
-        result=read_optical_pdf((root/"score.pdf").read_bytes(),timeout=120)
+        pdf=(root/"score.pdf").read_bytes()
+        if os.getenv("NOTA_FIXTURE_OUTPUT"):
+            Path(os.environ["NOTA_FIXTURE_OUTPUT"]).write_bytes(pdf)
+        result=read_optical_pdf(pdf,timeout=120)
     actual=[(e["midi"],round(e["onset_beats"],4),round(e["duration_beats"],4)) for e in result["events"]]
     truth=Counter(EXPECTED)
     found=Counter(actual)
