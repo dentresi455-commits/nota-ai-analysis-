@@ -1,6 +1,6 @@
 FROM ubuntu:24.04 AS fixture
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends lilypond python3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends lilypond ghostscript fonts-urw-base35 python3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY benchmark_optical_pdf.py score_sources.py musicxml_score.py ./
 RUN mkdir -p /fixture && python3 -c 'from benchmark_optical_pdf import SCORE; open("/fixture/score.ly","w").write(SCORE)' && lilypond -dno-point-and-click -o /fixture/score /fixture/score.ly
