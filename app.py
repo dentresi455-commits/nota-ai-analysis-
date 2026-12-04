@@ -30,7 +30,7 @@ try:
 except ImportError:
     pass
 
-app = FastAPI(title="NOTA AI Analysis", version="0.9.11")
+app = FastAPI(title="NOTA AI Analysis", version="0.9.12")
 # Reject concurrent heavy jobs rather than accumulating uploads in RAM.
 _ANALYSIS_LOCK = asyncio.Lock()
 MAX_PDF = (32 if os.getenv("NOTA_OMR_V3_ENABLED", "false").lower() == "true" else 8) * 1024 * 1024
@@ -209,7 +209,9 @@ if os.getenv("NOTA_FULL_ALIGNMENT_ENABLED", "false").lower() == "true":
 def health():
     from score_sources import audiveris_binary
     from score_omr_v3 import omr_bridge_configured
-    return {"status": "ok", "version": "0.9.11",
+    from remote_optical import optical_worker_configured
+    return {"status": "ok", "version": "0.9.12",
+            "remote_optical_configured": optical_worker_configured(),
             "omr_bridge_configured": omr_bridge_configured(),
             "mxl_enabled": True,
             "local_optical_omr_configured": bool(audiveris_binary()),
@@ -816,6 +818,17 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
         progress("comparison")
     except Exception as exc:
         failures.append(("score",_safe_reason(exc)));_LOG.warning("NOTA_PARTIAL score %s",failures[-1][1])
+    # Isolated, provider-independent optical fallback, bounded to remaining budget.
+    if normalized_score and exercise is None and not (score_data or {}).get("notes") and loop.time()<deadline-20:
+        try:
+            from remote_optical import optical_worker_configured,read_remote_pdf
+            if optical_worker_configured():
+                async with asyncio.timeout(max(1,deadline-loop.time()-15)):
+                    score_data=await read_remote_pdf(normalized_score,timeout=min(100,deadline-loop.time()-16))
+                failures.append(("score","optical_transcription_requires_review"))
+                progress("score","optical_transcription_requires_review")
+        except Exception as exc:
+            _LOG.warning("NOTA_REMOTE_OPTICAL_FAILED %s",str(exc) if isinstance(exc,RuntimeError) and str(exc).startswith("optical_worker_http_") else type(exc).__name__)
     # Optional, local optical engine only when explicitly installed/configured.
     # Do not replace an already measured excerpt with a new estimate.
     if normalized_score and exercise is None and not (score_data or {}).get("notes") and loop.time()<deadline-20:
@@ -824,6 +837,7 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
             if audiveris_binary():
                 from functools import partial
                 score_data=await run_in_threadpool(partial(read_optical_pdf,normalized_score,timeout=min(60,deadline-loop.time()-15)))
+                failures.append(("score","optical_transcription_requires_review"))
                 progress("score","optical_transcription_requires_review")
         except Exception as exc:
             _LOG.warning("NOTA_LOCAL_OPTICAL_FAILED %s",type(exc).__name__)
@@ -856,9 +870,11 @@ async def _run_files(pdf_bytes,audio_bytes,score_name,audio_name,exercise,bpm,be
                 partial["stage_failures"]=[{"stage":k,"reason":v} for k,v in failures]
                 return partial
     component_data,component=_score_pitch_component(score_data or {})
-    if score_data and audio_data and (component or component_data is None or (audio_data.get("polyphonic_observations") or {}).get("independent_pair_candidates")):
+    if score_data and score_data.get("notes") and audio_data and (component or component_data is None or (audio_data.get("polyphonic_observations") or {}).get("independent_pair_candidates")):
         partial=_partial_report(score_data,audio_data,None,None,profile,score_type,"comparison","chord_component_only",bpm=bpm,observed=checkpoint_grade())
-        if partial:return partial
+        if partial:
+            partial["stage_failures"]=[{"stage":k,"reason":v} for k,v in failures]
+            return partial
     if not failures and score_data and audio_data:
         try:
             if loop.time()>=deadline-5:raise TimeoutError()
