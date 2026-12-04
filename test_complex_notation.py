@@ -214,5 +214,50 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
 
 
+class RemoteOpticalTests(unittest.IsolatedAsyncioTestCase):
+    def fixture(self):
+        return {"score":{"omr_engine":"audiveris_local","notes":[66,69],"events":[{"midi":66,"onset_beats":0,"duration_beats":.5},{"midi":69,"onset_beats":0,"duration_beats":.5}],"confidence":"high","warnings":["polyphony"]}}
+
+    async def test_remote_worker_validates_and_retains_review_only_result(self):
+        import httpx
+        from unittest.mock import patch
+        from remote_optical import read_remote_pdf, URL
+        def handler(request):
+            self.assertEqual(str(request.url),URL)
+            self.assertEqual(request.headers["Authorization"],"Bearer test-only")
+            self.assertEqual(request.content,b"%PDF-test")
+            return httpx.Response(200,json=self.fixture())
+        with patch.dict("os.environ",{"NOTA_ENABLE_OPTICAL_WORKER":"true","NOTA_OPTICAL_WORKER_TOKEN":"test-only"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                result=await read_remote_pdf(b"%PDF-test",client=client)
+        self.assertEqual(result["notes"],[66,69])
+        self.assertEqual(result["omr_engine"],"audiveris_remote")
+        self.assertEqual(result["confidence"],"low")
+        self.assertTrue(result["needs_review"])
+        self.assertTrue(result["incomplete"])
+
+    def test_invalid_remote_pitch_and_time_rejected(self):
+        from remote_optical import validate_score
+        for field,value in (("midi",999),("duration_beats",0),("onset_beats",-1),("duration_beats",float("nan"))):
+            result=self.fixture()
+            result["score"]["events"][0][field]=value
+            with self.assertRaises(ValueError):
+                validate_score(result)
+
+    async def test_remote_worker_does_not_follow_redirect(self):
+        import httpx
+        from unittest.mock import patch
+        from remote_optical import read_remote_pdf
+        calls=[]
+        def handler(request):
+            calls.append(str(request.url))
+            return httpx.Response(302,headers={"Location":"https://example.org/"})
+        with patch.dict("os.environ",{"NOTA_ENABLE_OPTICAL_WORKER":"true","NOTA_OPTICAL_WORKER_TOKEN":"test-only"}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with self.assertRaisesRegex(RuntimeError,"optical_worker_http_302"):
+                    await read_remote_pdf(b"%PDF-test",client=client)
+        self.assertEqual(len(calls),1)
+
+
 if __name__=="__main__":
     unittest.main()
